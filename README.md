@@ -1,12 +1,32 @@
-# AortaSeg
+# AortaSeg: Test-Time Adaptation for True and False Lumen Segmentation in Aortic CTA
 
-AortaSeg segments the true lumen (TL) and false lumen (FL) of a dissected aorta in 3D CT angiography (CTA) scans. It trains a segmentation model on labeled source scans and adapts it to each target scan without requiring target labels.
+## Table of Contents
 
-The repository contains the PyTorch implementation, preprocessing and evaluation scripts, and tests. Supply your own scans and either train a model or provide a compatible checkpoint.
+- [Overview](#overview)
+- [Requirements](#requirements)
+- [Training](#training)
+  - [Data Preparation](#data-preparation)
+- [Inference](#inference)
+- [Evaluation](#evaluation)
+- [Results](#results)
+  - [Quantitative Comparison](#quantitative-comparison)
+  - [Ablation Study](#ablation-study)
+  - [Visualization](#visualization)
+- [Future Work](#future-work)
 
-## Installation
+<a id="overview"></a>
+## 🔊 Overview
 
-Run the examples from the repository root in a Bash or Zsh shell.
+AortaSeg separates the true lumen (TL) and false lumen (FL) in CT angiography (CTA) scans of aortic dissection. During training, the model learns from individual 3D patches and the reconstructed aortic volume. At test time, it uses a Fourier-transformed copy of each scan to adapt to differences in image appearance across centers. Adaptation requires no target annotations.
+
+![AortaSeg framework showing aortic cropping, joint patch and volume training, and test-time adaptation](assets/readme/figure-3-framework.png)
+
+*Original AortaSeg framework. The current repository implements the 3D encoder–decoder in [model.py](aortaseg/model.py).*
+
+<a id="requirements"></a>
+## 📋 Requirements
+
+Run the following commands in Bash or Zsh.
 
 ```bash
 git clone https://github.com/wenjing-gg/AortaSeg.git
@@ -17,21 +37,38 @@ python -m pip install -r requirements.txt
 python -m pip install TotalSegmentator
 ```
 
-The default preprocessing step uses TotalSegmentator to locate the aorta. To process the full scan, skip that installation and add `--no_crop` to the preprocessing command. Full scans typically produce more blocks.
+TotalSegmentator locates the aorta before patch extraction. To process the full scan, omit the last installation step and use `--no_crop` during preprocessing. Supply your own scans and either train a model or provide a compatible checkpoint.
 
-## Prepare the scans
+<a id="training"></a>
+## 🌈 Training
 
-Place each NIfTI image and its matching mask in the same directory. Use a distinct case ID across the three source splits. Masks must be spatially aligned with their scans and use **0** for background, **1** for TL and **2** for FL.
+<a id="data-preparation"></a>
+### 📜 Data Preparation
+
+Keep patients separate across the training, validation and test splits. Pair each CTA scan with a spatially aligned NIfTI mask using the same case ID. Target masks are optional and are used only for evaluation.
 
 ```text
 data/raw/
-  train/   S001_image.nii.gz   S001_label.nii.gz
-  val/     S002_image.nii.gz   S002_label.nii.gz
-  test/    S003_image.nii.gz   S003_label.nii.gz
-  target/  T001_image.nii.gz
+├── train/
+│   ├── S001_image.nii.gz
+│   └── S001_label.nii.gz
+├── val/
+│   ├── S002_image.nii.gz
+│   └── S002_label.nii.gz
+├── test/
+│   ├── S003_image.nii.gz
+│   └── S003_label.nii.gz
+└── target/
+    └── T001_image.nii.gz
 ```
 
-Source training requires labels in all three source splits. Target labels are optional. Include them before preprocessing if you want automatic scoring. If you already have a checkpoint, prepare only the target split and skip training.
+| Label | Structure |
+| ---: | --- |
+| 0 | Background |
+| 1 | True lumen (TL) |
+| 2 | False lumen (FL) |
+
+Preprocessing resamples each scan to 1 mm isotropic spacing, normalizes intensities and extracts overlapping blocks of up to 64 × 64 × 64 voxels.
 
 ```bash
 for split in train val test target; do
@@ -41,9 +78,17 @@ for split in train val test target; do
 done
 ```
 
-Preprocessing resamples each scan to 1 mm isotropic spacing, normalizes intensities and extracts overlapping blocks of up to 64 × 64 × 64 voxels. Each `<case>_blocks.npz` stores the blocks and the spatial information needed to reconstruct the prediction.
+Each archive stores the image blocks, their spatial coordinates and any available labels.
 
-## Train the source model
+```text
+data/blocks/
+├── train/S001_blocks.npz
+├── val/S002_blocks.npz
+├── test/S003_blocks.npz
+└── target/T001_blocks.npz
+```
+
+### Train the Source Model
 
 ```bash
 python scripts/train_sourceCTA_block.py \
@@ -53,11 +98,14 @@ python scripts/train_sourceCTA_block.py \
   --checkpoint_dir artifacts/AortaSeg
 ```
 
-Training selects `aortaseg_best.pth` by validation Dice and evaluates the selected checkpoint on the held-out test split. The checkpoint directory also contains `splits.csv`, `training.csv` and `test_metrics.csv`.
+Training selects the checkpoint with the highest validation Dice and evaluates it on the held-out test split. The checkpoint directory contains `aortaseg_best.pth`, `splits.csv`, `training.csv` and `test_metrics.csv`.
 
-## Segment target scans
+<a id="inference"></a>
+## 🌟 Inference
 
-First, domain inversion generates a source-like version of each target scan. Test-time adaptation then uses these paired blocks to generate pseudo-labels, adapt the model per case and combine predictions.
+If you already have a checkpoint, preprocess just the target split and set `checkpoint` to your weights file.
+
+First generate a source-like copy of each target scan. Then run adaptation with the original blocks in `--t_data_dir` and their transformed copies in `--s_data_dir`. Both directories must contain matching cases.
 
 ```bash
 checkpoint=artifacts/AortaSeg/aortaseg_best.pth
@@ -74,15 +122,12 @@ python scripts/ttaCTA_t.py \
   --output_dir outputs/target
 ```
 
-Point `--s_data_dir` at the **inverted target blocks**. Each file must match the corresponding target case, block coordinates and image grid.
+Each case starts from the same source checkpoint. AortaSeg combines the two predictions using their entropy and saves `outputs/target/<case>_pred.nii.gz`. The mask covers the full **resampled 1 mm grid**. Use the NIfTI affine to align it with the original CTA.
 
-The script writes `outputs/target/<case>_pred.nii.gz` using the same label values as the masks. Predictions cover the full **resampled 1 mm grid**. When overlaying them on the original scan, align the images using their NIfTI affines.
+<a id="evaluation"></a>
+## 📊 Evaluation
 
-## Evaluate predictions
-
-For labeled target cases, adaptation writes `outputs/target/metrics.csv`. It reports Dice, IoU, sensitivity, positive predictive value, HD95 and average symmetric surface distance for each lumen, along with geometric errors.
-
-To score saved predictions on the same grid, run
+For labeled target scans, inference writes per-case scores to `outputs/target/metrics.csv`. To evaluate saved masks on the same grid, run
 
 ```bash
 python scripts/score.py \
@@ -91,11 +136,62 @@ python scripts/score.py \
   --output outputs/rescored.csv
 ```
 
-To compare two or more models on the same cases, pass one `--input COHORT MODEL CSV` per result file to [summarize.py](scripts/summarize.py). The default reference model name is `AortaSeg`.
+To compare methods, supply one `--input COHORT MODEL CSV` per result file. For example, with a second set of scores in `outputs/baseline.csv`, run
 
-## Tests
+```bash
+python scripts/summarize.py --input target AortaSeg outputs/target/metrics.csv --input target Baseline outputs/baseline.csv --output_dir outputs/statistics
+```
+
+The summary reports matched case counts, mean scores, bootstrap intervals, paired comparisons and exclusions.
+
+<details>
+<summary>Run the repository tests</summary>
 
 ```bash
 python -m pip install pytest
 python -m pytest -q
 ```
+
+</details>
+
+<a id="results"></a>
+## 📜 Results
+
+<a id="quantitative-comparison"></a>
+### 💡 Quantitative Comparison
+
+The following AortaSeg scores come from the earlier public repository (revision `257f278`). Dice measures overlap. Average symmetric surface distance (ASSD) measures boundary error in millimetres.
+
+| Cohort | TL Dice ↑ | FL Dice ↑ | TL ASSD ↓ | FL ASSD ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| imageTAAD | 0.9174 | 0.9005 | 1.23 | 3.37 |
+| imageTBAD | 0.8092 | 0.7597 | 5.15 | 7.21 |
+| AVT-AD | 0.7263 | 0.8612 | 4.66 | 2.30 |
+| ANZHEN | 0.8802 | 0.8713 | 2.10 | 4.01 |
+
+<a id="ablation-study"></a>
+### 💡 Ablation Study
+
+Use the following settings to isolate individual components. Save each run in a separate output directory and compare the same target cases.
+
+| Experiment | Change from the default workflow |
+| --- | --- |
+| Full AortaSeg | Run training and inference as shown above |
+| Without aortic cropping | Preprocess every split with `--no_crop` and retrain |
+| Patch supervision only | Retrain with `--volume_weight 0` |
+| Without Fourier transfer | Pass the original target blocks to both inference directories |
+| Without adaptation | Set `--tta_steps 0` to return the source prediction on transformed blocks |
+| Without prediction fusion | Set `--no_fusion` to retain only the adapted prediction |
+| Without the shape loss | Set `--shape_loss_weight 0` during adaptation |
+
+<a id="visualization"></a>
+### ☀️ Visualization
+
+![Three-dimensional lumen reconstructions and axial CTA overlays from the earlier public AortaSeg comparison](assets/readme/figure-4-qualitative-analysis.png)
+
+*The first row shows reference masks. The remaining rows compare model predictions. Orange marks the true lumen and blue marks the false lumen.*
+
+<a id="future-work"></a>
+## 😽 Future Work
+
+One open question is how well test-time adaptation preserves the boundary between the two lumina across scanners and contrast protocols.
